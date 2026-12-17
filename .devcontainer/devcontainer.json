@@ -1,0 +1,35 @@
+{
+    "name": "httpretry",
+    "dockerComposeFile": "docker-compose.yml",
+    "service": "vscode",
+    "workspaceFolder": "/workspace",
+    "overrideCommand": true,
+    "mounts": [
+        "type=bind,source=${localEnv:HOME}/.zsh_history,target=/home/user/.zsh_history",
+        "type=bind,source=${localEnv:HOME}/.gitconfig,target=/home/user/.gitconfig,readonly"
+    ],
+    "customizations": {
+        "vscode": {
+            "extensions": ["golang.go", "redhat.vscode-yaml", "eamodio.gitlens"],
+            "settings": {
+                "files.eol": "\n",
+                "editor.formatOnSave": true,
+                "go.buildTags": "",
+                "go.toolsEnvVars": {"CGO_ENABLED": "0"},
+                "go.useLanguageServer": true,
+                "go.testEnvVars": {"CGO_ENABLED": "1"},
+                "go.testFlags": ["-v", "-race"],
+                "go.testTimeout": "10s",
+                "go.coverOnSingleTest": true,
+                "go.coverOnSingleTestFile": true,
+                "go.coverOnTestPackage": true,
+                "go.lintTool": "golangci-lint-v2",
+                "go.alternateTools": {"golangci-lint-v2": "/go/bin/golangci-lint"},
+                "go.lintOnSave": "package",
+                "[go]": {"editor.codeActionsOnSave": {"source.organizeImports": "always"}},
+                "gopls": {"usePlaceholders": false, "staticcheck": true, "formatting.gofumpt": true},
+                "remote.extensionKind": {"ms-azuretools.vscode-docker": "workspace"}
+            }
+        }
+    }
+}
