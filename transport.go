@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,15 +29,14 @@ type Transport struct {
 	// and leaves the response open for the caller. The default is 5s.
 	MaxWait time.Duration
 
-	// Policy selects eligible requests and failures. Nil uses DefaultPolicy.
-	Policy Policy
+	// Methods lists the HTTP methods safe to repeat on this transport.
+	// Nil allows GET, HEAD, OPTIONS, TRACE, PUT and DELETE. An empty list
+	// disables retries. Only add POST for operations known to be idempotent.
+	Methods []string
 
-	// Backoff supplies local delays when Retry-After is absent or invalid.
-	// Nil uses exponential backoff with jitter.
-	Backoff Backoff
-
-	// Observer receives scheduled retries. Nil disables notifications.
-	Observer Observer
+	// ShouldRetry selects which responses and errors to retry. Nil uses
+	// [Default]. The transport always enforces replay and attempt limits.
+	ShouldRetry Condition
 }
 
 // RoundTrip returns the final response with its body open. For a retry with
@@ -58,7 +58,7 @@ func (t Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 			return nil, err
 		}
-		if !replayable || attempt >= t.MaxAttempts || !t.shouldRetry(resp, attemptErr) {
+		if !replayable || attempt >= t.MaxAttempts || !t.matches(resp, attemptErr) {
 			return finalResult(resp, attemptErr)
 		}
 
@@ -68,7 +68,7 @@ func (t Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return finalResult(resp, attemptErr)
 		}
 		discard(resp)
-		if err := t.waitForRetry(ctx, attempt, resp, delay); err != nil {
+		if err := wait(ctx, delay); err != nil {
 			return nil, err
 		}
 	}
@@ -77,11 +77,18 @@ func (t Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 // CloseIdleConnections forwards [http.Client.CloseIdleConnections] to Base
 // when it supports closing idle connections.
 func (t Transport) CloseIdleConnections() {
-	closeIdleConnections(t.Base)
+	if base, ok := t.withDefaults().Base.(interface{ CloseIdleConnections() }); ok {
+		base.CloseIdleConnections()
+	}
 }
 
 func (t Transport) withDefaults() Transport {
-	t.Base = baseTransport(t.Base)
+	if t.Base == nil {
+		t.Base = http.DefaultTransport
+	}
+	if t.ShouldRetry == nil {
+		t.ShouldRetry = Default
+	}
 	if t.MaxAttempts <= 0 {
 		t.MaxAttempts = 3
 	}
@@ -100,32 +107,27 @@ func (t Transport) canReplay(req *http.Request) bool {
 	if t.MaxAttempts == 1 || (hasBody(req) && req.GetBody == nil) {
 		return false
 	}
-	if t.Policy == nil {
-		return DefaultPolicy{}.IsIdempotent(req)
+	method := req.Method
+	if method == "" {
+		method = http.MethodGet
 	}
-
-	return t.Policy.IsIdempotent(req)
-}
-
-func (t Transport) shouldRetry(resp *http.Response, err error) bool {
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return false
-		}
-		if t.Policy == nil {
-			return DefaultPolicy{}.RetryError(err)
-		}
-
-		return t.Policy.RetryError(err)
+	if t.Methods != nil {
+		return slices.Contains(t.Methods, method)
 	}
-	if resp == nil {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, http.MethodPut, http.MethodDelete:
+		return true
+	default:
 		return false
 	}
-	if t.Policy == nil {
-		return DefaultPolicy{}.RetryStatus(resp.StatusCode)
+}
+
+func (t Transport) matches(resp *http.Response, err error) bool {
+	if err != nil {
+		return !errors.Is(err, context.Canceled) && t.ShouldRetry(nil, err)
 	}
 
-	return t.Policy.RetryStatus(resp.StatusCode)
+	return resp != nil && t.ShouldRetry(resp, nil)
 }
 
 func (t Transport) retryDelay(ctx context.Context, attempt int, resp *http.Response) (time.Duration, bool) {
@@ -135,7 +137,7 @@ func (t Transport) retryDelay(ctx context.Context, attempt int, resp *http.Respo
 		delay, specified = parseRetryAfter(resp.Header.Get("Retry-After"))
 	}
 	if !specified {
-		delay = t.localDelay(attempt)
+		delay = backoff(attempt, t.MinWait, t.MaxWait)
 	}
 	if deadline, ok := ctx.Deadline(); ok && delay >= time.Until(deadline) {
 		return 0, false
@@ -143,58 +145,6 @@ func (t Transport) retryDelay(ctx context.Context, attempt int, resp *http.Respo
 
 	// A server delay is a minimum. Clamping it would send a request too early.
 	return delay, delay <= t.MaxWait
-}
-
-func (t Transport) localDelay(attempt int) time.Duration {
-	if t.Backoff != nil {
-		delay := t.Backoff.Delay(attempt, t.MinWait, t.MaxWait)
-
-		return min(t.MaxWait, max(t.MinWait, delay))
-	}
-
-	return backoff(attempt, t.MinWait, t.MaxWait)
-}
-
-func (t Transport) waitForRetry(ctx context.Context, attempt int, resp *http.Response, delay time.Duration) error {
-	if t.Observer != nil {
-		var statusCode int
-		if resp != nil {
-			statusCode = resp.StatusCode
-		}
-		t.Observer.RetryScheduled(attempt, statusCode, delay)
-	}
-
-	return wait(ctx, delay)
-}
-
-// Backoff selects a local delay when the server provides no valid Retry-After.
-// Implementations must be safe for concurrent use.
-type Backoff interface {
-	// Delay receives the number of completed attempts, starting at one.
-	// The transport clamps the result to the supplied bounds.
-	Delay(attempt int, minWait, maxWait time.Duration) time.Duration
-}
-
-// Observer receives retry metadata without request URLs, headers or raw
-// errors. Implementations must be concurrency-safe and should return promptly.
-type Observer interface {
-	// RetryScheduled reports the completed attempt number and the planned
-	// delay before the next call to Base. A transport error has status zero.
-	RetryScheduled(attempt, statusCode int, delay time.Duration)
-}
-
-func baseTransport(base http.RoundTripper) http.RoundTripper {
-	if base == nil {
-		return http.DefaultTransport
-	}
-
-	return base
-}
-
-func closeIdleConnections(base http.RoundTripper) {
-	if closer, ok := baseTransport(base).(interface{ CloseIdleConnections() }); ok {
-		closer.CloseIdleConnections()
-	}
 }
 
 func hasBody(req *http.Request) bool {

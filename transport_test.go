@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -180,6 +179,128 @@ func TestReplayEligibility(t *testing.T) {
 	}
 }
 
+func TestShouldRetry(t *testing.T) {
+	t.Parallel()
+
+	getOnly := []string{http.MethodGet}
+	postOnly := []string{http.MethodPost}
+	for _, tc := range []struct {
+		// name identifies the transport guard or custom decision.
+		name string
+
+		// methods replaces the default set of idempotent methods.
+		methods []string
+
+		// method is the outbound request method.
+		method string
+
+		// stream marks a body with no GetBody function.
+		stream bool
+
+		// first is the result of the initial send.
+		first reply
+
+		// limit includes the original request.
+		limit int
+
+		// checks counts the results eligible for the custom condition.
+		checks int
+
+		// sends includes the initial request.
+		sends int
+	}{
+		{"custom status", getOnly, "GET", false, reply{status: 529}, 2, 1, 2},
+		{"replace defaults", getOnly, "GET", false, reply{status: 503}, 2, 1, 1},
+		{"restrict methods", getOnly, "PUT", false, reply{status: 529}, 2, 0, 1},
+		{"empty methods", []string{}, "GET", false, reply{status: 529}, 2, 0, 1},
+		{"read-only POST", postOnly, "POST", false, reply{status: 529}, 2, 1, 2},
+		{"one-shot POST", postOnly, "POST", true, reply{status: 529}, 2, 0, 1},
+		{"ordinary POST", nil, "POST", false, reply{status: 529}, 2, 0, 1},
+		{"custom error", nil, "GET", false, reply{err: errors.ErrUnsupported}, 2, 1, 2},
+		{"canceled", nil, "GET", false, reply{err: context.Canceled}, 2, 0, 1},
+		{"limit reached", nil, "GET", false, reply{status: 529}, 1, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			req := newRequest(t, tc.method, strings.NewReader("payload"))
+			if tc.stream {
+				req.GetBody = nil
+			}
+			wire := script{steps: []reply{tc.first, {status: 200}}}
+			checks := 0
+			tr := httpretry.Transport{
+				Base:        &wire,
+				Methods:     tc.methods,
+				MaxAttempts: tc.limit,
+				MaxWait:     time.Nanosecond,
+				ShouldRetry: func(resp *http.Response, err error) bool {
+					checks++
+					if err != nil {
+						return true
+					}
+
+					return resp.StatusCode == 529
+				},
+			}
+			resp, err := tr.RoundTrip(req)
+			if tc.first.err != nil && tc.sends == 1 {
+				requireFailure(t, resp, err, tc.first.err)
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+			}
+			if wire.calls != tc.sends || checks != tc.checks {
+				t.Errorf("got %d sends and %d checks, want %d and %d", wire.calls, checks, tc.sends, tc.checks)
+			}
+		})
+	}
+}
+
+func TestClientRetryHeader(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "0")
+		if calls.Add(1) == 1 {
+			w.Header().Set("X-Retryable", "true")
+			w.WriteHeader(529)
+
+			return
+		}
+		w.Header().Set("X-Retryable", "false")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "final response")
+	}))
+	defer server.Close()
+
+	allowed := func(resp *http.Response, _ error) bool {
+		return resp == nil || resp.Header.Get("X-Retryable") != "false"
+	}
+	client := &http.Client{Transport: httpretry.Transport{
+		ShouldRetry: httpretry.All(allowed, httpretry.Any(httpretry.Default, httpretry.StatusCodes(529))),
+	}}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 || resp.StatusCode != http.StatusInternalServerError || string(body) != "final response" {
+		t.Fatalf("got %d sends, status %d and body %q", calls.Load(), resp.StatusCode, body)
+	}
+}
+
 func TestClientReplaysPUT(t *testing.T) {
 	const payload = "request payload"
 	var calls atomic.Int32
@@ -297,8 +418,7 @@ func (c *idleCloser) CloseIdleConnections() { c.closed = true }
 
 func TestCloseIdleConnections(t *testing.T) {
 	base := &idleCloser{}
-	limit := &httpretry.RateLimitTransport{Base: base}
-	client := &http.Client{Transport: httpretry.Transport{Base: limit}}
+	client := &http.Client{Transport: httpretry.Transport{Base: base}}
 	client.CloseIdleConnections()
 	if !base.closed {
 		t.Error("base transport did not receive CloseIdleConnections")
@@ -431,72 +551,6 @@ func TestInterruptedBackoff(t *testing.T) {
 		discarded := wire.steps[0].body
 		if discarded.closes != 1 || !discarded.closedAt.Equal(start) {
 			t.Error("response body must be closed before backoff begins")
-		}
-	})
-}
-
-// steppedBackoff deliberately returns values outside both configured bounds.
-type steppedBackoff struct{}
-
-func (steppedBackoff) Delay(attempt int, minWait, _ time.Duration) time.Duration {
-	return time.Duration(attempt-1) * minWait
-}
-
-type notification struct {
-	// attempt counts completed sends.
-	attempt int
-
-	// status is zero for a transport error.
-	status int
-
-	// delay is the scheduled wait before the next attempt.
-	delay time.Duration
-}
-
-type notifications []notification
-
-func (n *notifications) RetryScheduled(attempt, status int, delay time.Duration) {
-	*n = append(*n, notification{attempt, status, delay})
-}
-
-func TestConfiguredBackoff(t *testing.T) {
-	t.Parallel()
-
-	synctest.Test(t, func(t *testing.T) {
-		wire := script{steps: []reply{
-			{status: 503, retryAfter: "invalid"},
-			{status: 429, retryAfter: "0"},
-			{err: io.EOF},
-			{status: 502},
-			{status: 503},
-		}}
-		var events notifications
-		tr := httpretry.Transport{
-			Base:        &wire,
-			MaxAttempts: 5,
-			MinWait:     time.Second,
-			MaxWait:     2500 * time.Millisecond,
-			Backoff:     steppedBackoff{},
-			Observer:    &events,
-		}
-		resp, err := tr.RoundTrip(newRequest(t, http.MethodGet, nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-		want := notifications{
-			{1, 503, time.Second},
-			{2, 429, 0},
-			{3, 0, 2 * time.Second},
-			{4, 502, tr.MaxWait},
-		}
-		if !slices.Equal(events, want) {
-			t.Fatalf("scheduled retries = %v, want %v", events, want)
-		}
-		for i, event := range events {
-			if delay := wire.steps[i+1].sent.Sub(wire.steps[i].sent); delay != event.delay {
-				t.Errorf("retry %d waited %v, announced %v", event.attempt, delay, event.delay)
-			}
 		}
 	})
 }
