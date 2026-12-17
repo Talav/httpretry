@@ -1,0 +1,12 @@
+name: httpretry_devcontainer
+services:
+  vscode:
+    build:
+      context: ..
+      dockerfile: .devcontainer/Dockerfile
+    working_dir: /workspace
+    volumes:
+      - ..:/workspace
+    environment:
+      TZ: America/Los_Angeles
+    command: sleep infinity
