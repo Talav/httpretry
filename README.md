@@ -1,5 +1,11 @@
 # httpretry
 
+[![tag](https://img.shields.io/github/tag/talav/httpretry.svg)](https://github.com/talav/httpretry/tags)
+[![Go Reference](https://pkg.go.dev/badge/github.com/talav/httpretry.svg)](https://pkg.go.dev/github.com/talav/httpretry)
+[![CI](https://github.com/talav/httpretry/workflows/HTTP%20Retry%20CI/badge.svg)](https://github.com/talav/httpretry/actions)
+[![codecov](https://codecov.io/gh/talav/httpretry/graph/badge.svg)](https://codecov.io/gh/talav/httpretry)
+[![License](https://img.shields.io/github/license/talav/httpretry)](./LICENSE)
+
 `github.com/talav/httpretry` adds retries and optional rate limiting to a standard Go HTTP client. It uses only the standard library.
 
 ```go
