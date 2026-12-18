@@ -1,15 +1,16 @@
-// Package httpretry retries idempotent HTTP requests through an http.RoundTripper.
+// Package httpretry provides two [http.RoundTripper] implementations for [http.Client].
+//
+// [Transport] retries transient failures on replayable requests.
+// [RateLimitTransport] spaces requests and shares HTTP 429 cooldowns.
+// Set [Transport.Base] to a shared [RateLimitTransport] to pace every attempt.
 package httpretry
 
 import (
 	"context"
 	"errors"
-	"math"
 	"math/rand/v2"
 	"net/http"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 )
 
@@ -77,15 +78,11 @@ func (t Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 // CloseIdleConnections forwards [http.Client.CloseIdleConnections] to Base
 // when it supports closing idle connections.
 func (t Transport) CloseIdleConnections() {
-	if base, ok := t.withDefaults().Base.(interface{ CloseIdleConnections() }); ok {
-		base.CloseIdleConnections()
-	}
+	closeIdleConnections(t.Base)
 }
 
 func (t Transport) withDefaults() Transport {
-	if t.Base == nil {
-		t.Base = http.DefaultTransport
-	}
+	t.Base = baseTransport(t.Base)
 	if t.ShouldRetry == nil {
 		t.ShouldRetry = Default
 	}
@@ -131,12 +128,8 @@ func (t Transport) matches(resp *http.Response, err error) bool {
 }
 
 func (t Transport) retryDelay(ctx context.Context, attempt int, resp *http.Response) (time.Duration, bool) {
-	var delay time.Duration
-	var specified bool
-	if resp != nil {
-		delay, specified = parseRetryAfter(resp.Header.Get("Retry-After"))
-	}
-	if !specified {
+	delay, ok := retryAfter(resp)
+	if !ok {
 		delay = backoff(attempt, t.MinWait, t.MaxWait)
 	}
 	if deadline, ok := ctx.Deadline(); ok && delay >= time.Until(deadline) {
@@ -145,6 +138,20 @@ func (t Transport) retryDelay(ctx context.Context, attempt int, resp *http.Respo
 
 	// A server delay is a minimum. Clamping it would send a request too early.
 	return delay, delay <= t.MaxWait
+}
+
+func baseTransport(base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		return http.DefaultTransport
+	}
+
+	return base
+}
+
+func closeIdleConnections(base http.RoundTripper) {
+	if closer, ok := baseTransport(base).(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
 
 func hasBody(req *http.Request) bool {
@@ -208,24 +215,6 @@ func discard(resp *http.Response) {
 	}
 }
 
-func wait(ctx context.Context, delay time.Duration) error {
-	if delay > 0 {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-	// The context timer can fire just after the retry timer at the deadline.
-	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
-		return context.DeadlineExceeded
-	}
-
-	return ctx.Err()
-}
-
 func backoff(attempt int, minWait, maxWait time.Duration) time.Duration {
 	// Sample the upper half of the exponential window. Grow it only up to
 	// maxWait so even the largest time.Duration cannot overflow.
@@ -236,26 +225,4 @@ func backoff(attempt int, minWait, maxWait time.Duration) time.Duration {
 	lower := max(minWait, upper/2)
 
 	return lower + rand.N(upper-lower+1) //nolint:gosec // Jitter only determines when to retry.
-}
-
-func parseRetryAfter(value string) (time.Duration, bool) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return 0, false
-	}
-	if strings.Trim(value, "0123456789") == "" {
-		seconds, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || seconds > math.MaxInt64/int64(time.Second) {
-			// A valid but unrepresentable wait must not turn into a short retry.
-			return math.MaxInt64, true
-		}
-
-		return time.Duration(seconds) * time.Second, true
-	}
-	when, err := http.ParseTime(value)
-	if err != nil {
-		return 0, false
-	}
-
-	return max(0, time.Until(when)), true
 }
